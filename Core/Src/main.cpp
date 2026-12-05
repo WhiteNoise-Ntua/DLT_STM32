@@ -1,0 +1,383 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Main program body
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2026 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+#include <MadgwickAHRS.h>
+#include <AltFK.h>
+#include <math.h>
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+
+/* USER CODE END PTD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+
+/* USER CODE BEGIN PV */
+const float GRAVITY = 9.80665f;
+const float CALIBRATION_ACCEL_TOLERANCE = 0.15f * GRAVITY;
+const float CALIBRATION_GYRO_MAX_DPS = 5.0f;
+
+
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MPU_Config(void);
+/* USER CODE BEGIN PFP */
+
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+
+//QUATERNION MADGWICK FILTER IMPLEMENTATION
+Madgwick attitudeFilter;
+bool attitudeFilterReady = false;
+
+Quaternion initialQuaternionFromAcceleration(float axBody,
+                                             float ayBody,
+                                             float azBody) {
+  const float accelNorm = sqrtf(axBody * axBody + ayBody * ayBody + azBody * azBody);
+  if (accelNorm < 0.001f) {
+    return Quaternion{1.0f, 0.0f, 0.0f, 0.0f};
+  }
+
+  const float gx = axBody / accelNorm;
+  const float gy = ayBody / accelNorm;
+  const float gz = azBody / accelNorm;
+  const float qw = 1.0f + gz;
+
+  if (qw < 1.0e-6f) {
+    return Quaternion{0.0f, 1.0f, 0.0f, 0.0f};
+  }
+
+  const float quaternionNorm = sqrtf(qw * qw + gx * gx + gy * gy);
+  return Quaternion{qw / quaternionNorm, gy / quaternionNorm,
+                    -gx / quaternionNorm, 0.0f};
+}
+
+void rotateBodyToEarth(const Quaternion &bodyToEarth,
+                       float axBody, float ayBody, float azBody,
+                       float &axE, float &ayE, float &azE);
+
+void rotateBodyToEarth(const Quaternion &bodyToEarth,
+                       float axBody, float ayBody, float azBody,
+                       float &axE, float &ayE, float &azE) {
+  // q * a_body * conjugate(q). bodyToEarth must be normalized.
+  const float qw = bodyToEarth.w;
+  const float qx = bodyToEarth.x;
+  const float qy = bodyToEarth.y;
+  const float qz = bodyToEarth.z;
+
+  const float tx = 2.0f * (qy * azBody - qz * ayBody);
+  const float ty = 2.0f * (qz * axBody - qx * azBody);
+  const float tz = 2.0f * (qx * ayBody - qy * axBody);
+
+  axE = axBody + qw * tx + (qy * tz - qz * ty);
+  ayE = ayBody + qw * ty + (qz * tx - qx * tz);
+  azE = azBody + qw * tz + (qx * ty - qy * tx);
+}
+//QUATERNION MADGWICK FILTER IMPLEMENTATION OVER
+
+// KALMAN FILTER IMPLEMENTATION: ΔΕ ΕΧΕΙ ΟΛΟΚΛΗΡΩΘΕΙ ΘΑ ΦΤΙΑΞΩ ΠΡΩΤΑ INITIALIZATION ICM & BARO.
+AltKF3 altitudeFilter;
+bool altitudeFilterReady = false;
+
+void predictAltitudeWithoutImu(unsigned long nowUs) {
+  if (!altitudeFilterReady) return;
+  if (lastAltitudePredictUs == 0) {
+    lastAltitudePredictUs = nowUs;
+    return;
+  }
+
+  const unsigned long elapsedUs = nowUs - lastAltitudePredictUs;
+  if (elapsedUs == 0) return;
+  lastAltitudePredictUs = nowUs;
+
+  // Split a delayed update into stable 50 ms prediction steps. Two seconds is
+  // enough to bridge the IMU stale timeout without doing unbounded catch-up
+  // work after a long peripheral stall.
+  float remainingS = fminf(static_cast<float>(elapsedUs) * 1.0e-6f, 2.0f);
+  while (remainingS > 0.0f) {
+    const float stepS = fminf(remainingS, 0.05f);
+    AltKF3_Predict(altitudeFilter, 0.0f, stepS);
+    remainingS -= stepS;
+  }
+  height = altitudeFilter.h;
+  velocity = altitudeFilter.v;
+}
+// KALMAN FILTER IMPLEMENTATION OVER
+
+// CALIBRATION
+struct ImuCalibration {
+  unsigned long startedAt = 0;
+  uint16_t samples = 0;
+  float accelSumX = 0.0f;
+  float accelSumY = 0.0f;
+  float accelSumZ = 0.0f;
+  float gyroSumX = 0.0f;
+  float gyroSumY = 0.0f;
+  float gyroSumZ = 0.0f;
+};
+
+/* H updateCAlibration καλειται απο την UpdateIMU, η οποια δε υπαρχει λογω ελλειψης αρχικοποιησης. Οταν γινει calibrationComplete = true, περναμε σε ARMED */
+ImuCalibration imuCalibration;
+float gyroBiasX = 0.0f;
+float gyroBiasY = 0.0f;
+float gyroBiasZ = 0.0f;
+
+void startCalibration(unsigned long now) {
+  imuCalibration = {};
+  imuCalibration.startedAt = now;
+  calibrationComplete = false;
+}
+
+void updateCalibration(unsigned long now, float axBody, float ayBody,
+                       float azBody, float gxBody, float gyBody, float gzBody) {
+  if (flightStage != CALIBRATION || calibrationComplete) return; // ΠΡΕΠΕΙ ΝΑ ΕΝΣΩΜΑΤΩΘΕΙ ΚΑΙ Η FSM LOGIC
+
+  if (!isfinite(axBody) || !isfinite(ayBody) || !isfinite(azBody) ||
+      !isfinite(gxBody) || !isfinite(gyBody) || !isfinite(gzBody)) {
+    imuCalibration = {};
+    imuCalibration.startedAt = now;
+    return;
+  }
+
+  const float accelMagnitude = sqrtf(axBody * axBody + ayBody * ayBody + azBody * azBody);
+  const float gyroMagnitude = sqrtf(gxBody * gxBody + gyBody * gyBody + gzBody * gzBody);
+  if (!isfinite(accelMagnitude) || !isfinite(gyroMagnitude) ||
+      fabsf(accelMagnitude - GRAVITY) > CALIBRATION_ACCEL_TOLERANCE ||
+      gyroMagnitude > CALIBRATION_GYRO_MAX_DPS) {
+    imuCalibration = {};
+    imuCalibration.startedAt = now;
+    return;
+  }
+
+  imuCalibration.accelSumX += axBody;
+  imuCalibration.accelSumY += ayBody;
+  imuCalibration.accelSumZ += azBody;
+  imuCalibration.gyroSumX += gxBody;
+  imuCalibration.gyroSumY += gyBody;
+  imuCalibration.gyroSumZ += gzBody;
+  ++imuCalibration.samples;
+
+  if (now - imuCalibration.startedAt < CALIBRATION_DURATION_MS ||
+      imuCalibration.samples < CALIBRATION_MIN_SAMPLES) return;
+
+  const float inverseSamples = 1.0f / static_cast<float>(imuCalibration.samples);
+  const float meanAx = imuCalibration.accelSumX * inverseSamples;
+  const float meanAy = imuCalibration.accelSumY * inverseSamples;
+  const float meanAz = imuCalibration.accelSumZ * inverseSamples;
+
+  gyroBiasX = imuCalibration.gyroSumX * inverseSamples;
+  gyroBiasY = imuCalibration.gyroSumY * inverseSamples;
+  gyroBiasZ = imuCalibration.gyroSumZ * inverseSamples;
+
+  const Quaternion initialAttitude =
+      initialQuaternionFromAcceleration(meanAx, meanAy, meanAz);
+  attitudeFilter.setQuaternion(initialAttitude.w, initialAttitude.x,
+                               initialAttitude.y, initialAttitude.z);
+  float meanAxEarth;
+  float meanAyEarth;
+  float meanAzEarth;
+  rotateBodyToEarth(initialAttitude, meanAx, meanAy, meanAz,
+                    meanAxEarth, meanAyEarth, meanAzEarth);
+  residualVerticalAcceleration = meanAzEarth - GRAVITY;
+  attitudeFilterReady = true;
+  calibrationComplete = true;
+}
+
+// CALIBRATION OVER
+
+/* USER CODE END 0 */
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+
+  /* USER CODE BEGIN 1 */
+
+  /* USER CODE END 1 */
+
+  /* MPU Configuration--------------------------------------------------------*/
+  MPU_Config();
+
+  /* MCU Configuration--------------------------------------------------------*/
+
+  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+  HAL_Init();
+
+  /* USER CODE BEGIN Init */
+
+  /* USER CODE END Init */
+
+  /* Configure the system clock */
+  SystemClock_Config();
+
+  /* USER CODE BEGIN SysInit */
+
+  /* USER CODE END SysInit */
+
+  /* Initialize all configured peripherals */
+  /* USER CODE BEGIN 2 */
+
+  /* USER CODE END 2 */
+
+  /* Infinite loop */
+  /* USER CODE BEGIN WHILE */
+  while (1)
+  {
+    /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
+  }
+  /* USER CODE END 3 */
+}
+
+/**
+  * @brief System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+  /** Supply configuration update enable
+  */
+  HAL_PWREx_ConfigSupply(PWR_LDO_SUPPLY);
+
+  /** Configure the main internal regulator output voltage
+  */
+  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE3);
+
+  while(!__HAL_PWR_GET_FLAG(PWR_FLAG_VOSRDY)) {}
+
+  /** Initializes the RCC Oscillators according to the specified parameters
+  * in the RCC_OscInitTypeDef structure.
+  */
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.HSIState = RCC_HSI_DIV1;
+  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Initializes the CPU, AHB and APB buses clocks
+  */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2
+                              |RCC_CLOCKTYPE_D3PCLK1|RCC_CLOCKTYPE_D1PCLK1;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_HSI;
+  RCC_ClkInitStruct.SYSCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_HCLK_DIV1;
+  RCC_ClkInitStruct.APB3CLKDivider = RCC_APB3_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_APB1_DIV1;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_APB2_DIV1;
+  RCC_ClkInitStruct.APB4CLKDivider = RCC_APB4_DIV1;
+
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/* USER CODE BEGIN 4 */
+
+/* USER CODE END 4 */
+
+ /* MPU Configuration */
+
+void MPU_Config(void)
+{
+  MPU_Region_InitTypeDef MPU_InitStruct = {0};
+
+  /* Disables the MPU */
+  HAL_MPU_Disable();
+
+  /** Initializes and configures the Region and the memory to be protected
+  */
+  MPU_InitStruct.Enable = MPU_REGION_ENABLE;
+  MPU_InitStruct.Number = MPU_REGION_NUMBER0;
+  MPU_InitStruct.BaseAddress = 0x0;
+  MPU_InitStruct.Size = MPU_REGION_SIZE_4GB;
+  MPU_InitStruct.SubRegionDisable = 0x87;
+  MPU_InitStruct.TypeExtField = MPU_TEX_LEVEL0;
+  MPU_InitStruct.AccessPermission = MPU_REGION_NO_ACCESS;
+  MPU_InitStruct.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
+  MPU_InitStruct.IsShareable = MPU_ACCESS_SHAREABLE;
+  MPU_InitStruct.IsCacheable = MPU_ACCESS_NOT_CACHEABLE;
+  MPU_InitStruct.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
+
+  HAL_MPU_ConfigRegion(&MPU_InitStruct);
+  /* Enables the MPU */
+  HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
+
+}
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
+  /* USER CODE BEGIN Error_Handler_Debug */
+  /* User can add his own implementation to report the HAL error return state */
+  __disable_irq();
+  while (1)
+  {
+  }
+  /* USER CODE END Error_Handler_Debug */
+}
+#ifdef USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  /* USER CODE BEGIN 6 */
+  /* User can add his own implementation to report the file name and line number,
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+  /* USER CODE END 6 */
+}
+#endif /* USE_FULL_ASSERT */
