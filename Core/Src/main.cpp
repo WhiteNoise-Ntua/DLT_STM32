@@ -254,7 +254,33 @@ int main(void)
 
   /* Initialize all configured peripherals */
   /* USER CODE BEGIN 2 */
+	BME280_InitCfg_t bme_cfg = {
+		  BME280_I2C_ADDR_GND,
+		  0x00U,
+		  0x2FU,
+		  100U
+	  };
 
+	BME280_Calib_t bme_cal = {};
+
+	BME280_Data bme_raw = {
+	  BME280_I2C_ADDR_GND,
+	  0U,
+	  0U,
+	  100U
+	};
+
+// Initialisation
+	if (BME280_Init(&hi2c1, &bme_cfg) != HAL_OK)
+	{
+		Error_Handler();
+	}
+
+//Calibration
+	if (BME280_ReadCalib(&hi2c1, BME280_I2C_ADDR_GND, 100U, &bme_cal) != HAL_OK)
+	{
+		Error_Handler();
+	}
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -264,6 +290,12 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+	if (BME280_GetSensors(&hi2c1, &bme_raw) == HAL_OK){
+	  //Πάντα πρώτα θερμοκρασία ώστε να ενημερωθεί το bme_cal.t_fine
+	  double temp_c   = BME280_GetTemp_C((int32_t)bme_raw.raw_temp, &bme_cal);
+	  double press_pa = BME280_GetPress_Pa((int32_t)bme_raw.raw_press, &bme_cal);
+	}
+	HAL_Delay(10U);
   }
   /* USER CODE END 3 */
 }
