@@ -5,7 +5,7 @@
  *      Author: ChrisAn
  */
 
-#include "bme280.h"
+#include <BME280.h>
 
 HAL_StatusTypeDef BME280_Init(I2C_HandleTypeDef *hi2c, const BME280_InitCfg_t *cfg)
 {

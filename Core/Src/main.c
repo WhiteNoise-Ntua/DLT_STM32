@@ -23,8 +23,8 @@
 /* USER CODE BEGIN Includes */
 #include <MadgwickAHRS.h>
 #include <AltFK.h>
+#include <BME280.h>
 #include <math.h>
-#include <bme280.h>
 
 /* USER CODE END Includes */
 
