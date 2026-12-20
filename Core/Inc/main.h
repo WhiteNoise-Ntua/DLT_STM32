@@ -29,6 +29,10 @@ extern "C" {
 /* Includes ------------------------------------------------------------------*/
 #include "stm32h7xx_hal.h"
 
+/* MERGED (SD logger / BSP): */
+#include "stm32h7xx_nucleo.h"
+#include <stdio.h>
+
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
@@ -57,6 +61,9 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+/* MERGED (SD logger): */
+#define SD_CS_Pin GPIO_PIN_4
+#define SD_CS_GPIO_Port GPIOG
 
 /* USER CODE BEGIN Private defines */
 

@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "fatfs.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -25,6 +26,9 @@
 #include <AltFK.h>
 #include <BME280.h>
 #include <math.h>
+/* MERGED (SD logger): */
+#include <string.h>
+#include <stdio.h>
 
 /* USER CODE END Includes */
 
@@ -45,12 +49,44 @@
 
 /* Private variables ---------------------------------------------------------*/
 
+COM_InitTypeDef BspCOMInit;
+
 I2C_HandleTypeDef hi2c1;
+
+SPI_HandleTypeDef hspi1;
 
 /* USER CODE BEGIN PV */
 const float GRAVITY = 9.80665f;
 const float CALIBRATION_ACCEL_TOLERANCE = 0.15f * GRAVITY;
 const float CALIBRATION_GYRO_MAX_DPS = 5.0f;
+
+/* MERGED (SD logger) variables ---------------------------------------------*/
+static uint8_t sd_write_disabled = 0U;
+
+#define SD_TEST_BUF_SIZE 8U
+static uint32_t test_log_buf[SD_TEST_BUF_SIZE];
+static volatile uint16_t test_log_w = 0;
+static uint16_t test_log_r = 0;
+static volatile uint32_t test_log_overruns = 0;
+static uint16_t test_log_max_depth = 0;
+
+#define SD_TEST_ROWS_PER_SERVICE 8U
+static uint32_t test_last_flush_ms = 0;
+static uint32_t test_flush_count = 0;
+static uint32_t test_consumed_total = 0;
+
+static uint8_t test_sd_ok = 0;
+
+static uint8_t sd_dummy_ready = 0;
+
+static FATFS sd_fs;
+static FIL altlog_file;
+static uint8_t sd_mounted = 0U;
+static uint8_t altlog_open = 0U;
+static uint32_t altlog_unsynced_lines = 0U;
+static uint32_t altlog_last_sync_ms = 0U;
+static FIL recovery_file;
+static uint8_t recovery_open = 0U;
 
 /* USER CODE END PV */
 
@@ -59,8 +95,16 @@ void SystemClock_Config(void);
 static void MPU_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_I2C1_Init(void);
+static void MX_SPI1_Init(void);
 /* USER CODE BEGIN PFP */
+/* MERGED (SD logger): */
+static void SD_Dummy_Check(void);
 
+static void SD_Test_PushSample(uint32_t t_sample);
+
+static void SD_Test_Flush(uint8_t drain_all);
+
+static void SD_Test_Init(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -225,6 +269,203 @@ void updateCalibration(unsigned long now, float axBody, float ayBody,
 
 // CALIBRATION OVER
 
+/* ===================== MERGED: SD LOGGER ===================== */
+static FRESULT SD_Logger_OpenAltLog(uint8_t reset_in_flight)
+{
+  FRESULT res;
+
+  res = f_mount(&sd_fs, USERPath, 1);
+  if (res != FR_OK)
+  {
+    sd_mounted = 0U;
+    return res;
+  }
+  sd_mounted = 1U;
+
+  if (reset_in_flight == 0U)
+  {
+    (void)f_unlink("altlog.csv");
+  }
+
+  res = f_open(&altlog_file, "altlog.csv", FA_OPEN_ALWAYS | FA_WRITE);
+  if (res != FR_OK)
+  {
+    altlog_open = 0U;
+    return res;
+  }
+  altlog_open = 1U;
+
+  if (f_size(&altlog_file) > 0U)
+  {
+    res = f_lseek(&altlog_file, f_size(&altlog_file));
+    if (res != FR_OK)
+    {
+      return res;
+    }
+    if (reset_in_flight != 0U)
+    {
+      UINT bw = 0U;
+      const char *msg = "# --- IN-FLIGHT RESET ---\r\n";
+      (void)f_write(&altlog_file, msg, (UINT)strlen(msg), &bw);
+    }
+  }
+  else
+  {
+    UINT bw = 0U;
+    const char *hdr = "time_ms,alt_m\r\n";
+    (void)f_write(&altlog_file, hdr, (UINT)strlen(hdr), &bw);
+  }
+
+  return f_sync(&altlog_file);
+}
+
+static FRESULT SD_Logger_AppendAltLog(uint32_t time_ms, float alt_m)
+{
+  char line[64];
+  UINT bw = 0U;
+  FRESULT res;
+  uint32_t now_ms;
+
+  if (altlog_open == 0U)
+  {
+    return FR_NOT_READY;
+  }
+
+  int len = snprintf(line, sizeof(line), "%lu,%.2f\r\n",
+                     (unsigned long)time_ms, (double)alt_m);
+  if ((len <= 0) || ((size_t)len >= sizeof(line)))
+  {
+    return FR_INVALID_PARAMETER;
+  }
+
+  res = f_write(&altlog_file, line, (UINT)len, &bw);
+  if (res != FR_OK)
+  {
+    return res;
+  }
+  if (bw != (UINT)len)
+  {
+    return FR_DISK_ERR;
+  }
+
+  altlog_unsynced_lines++;
+  now_ms = HAL_GetTick();
+
+  if ((altlog_unsynced_lines >= 50U) ||
+      ((now_ms - altlog_last_sync_ms) >= 1000U))
+  {
+    res = f_sync(&altlog_file);
+    if (res == FR_OK)
+    {
+      altlog_unsynced_lines = 0U;
+      altlog_last_sync_ms = now_ms;
+    }
+    return res;
+  }
+
+  return FR_OK;
+}
+
+static void SD_Logger_CloseAltLog(uint8_t unmount)
+{
+  if (altlog_open != 0U)
+  {
+    (void)f_sync(&altlog_file);
+    (void)f_close(&altlog_file);
+    altlog_open = 0U;
+    altlog_unsynced_lines = 0U;
+  }
+
+  if ((unmount != 0U) && (sd_mounted != 0U))
+  {
+    (void)f_mount(NULL, USERPath, 0);
+    sd_mounted = 0U;
+  }
+}
+
+static FRESULT SD_Logger_OpenRecoveryLog(void)
+{
+  FRESULT res;
+  UINT bw = 0U;
+
+  if (sd_mounted == 0U)
+  {
+    return FR_NOT_READY;
+  }
+
+  res = f_open(&recovery_file, "recovery_events.csv", FA_OPEN_ALWAYS | FA_WRITE);
+  if (res != FR_OK)
+  {
+    recovery_open = 0U;
+    return res;
+  }
+  recovery_open = 1U;
+
+  if (f_size(&recovery_file) > 0U)
+  {
+    res = f_lseek(&recovery_file, f_size(&recovery_file));
+    if (res != FR_OK)
+    {
+      return res;
+    }
+  }
+  else
+  {
+    const char *hdr = "time_ms,event\r\n";
+    res = f_write(&recovery_file, hdr, (UINT)strlen(hdr), &bw);
+    if (res != FR_OK)
+    {
+      return res;
+    }
+  }
+
+  return f_sync(&recovery_file);
+}
+
+static FRESULT SD_Logger_LogRecoveryEvent(uint32_t time_ms, const char *event_name)
+{
+  char line[96];
+  UINT bw = 0U;
+  FRESULT res;
+  int len;
+
+  if ((recovery_open == 0U) || (event_name == NULL))
+  {
+    return FR_NOT_READY;
+  }
+
+  len = snprintf(line, sizeof(line), "%lu,%s\r\n",
+                 (unsigned long)time_ms, event_name);
+  if ((len <= 0) || ((size_t)len >= sizeof(line)))
+  {
+    return FR_INVALID_PARAMETER;
+  }
+
+  res = f_write(&recovery_file, line, (UINT)len, &bw);
+  if (res != FR_OK)
+  {
+    return res;
+  }
+  if (bw != (UINT)len)
+  {
+    return FR_DISK_ERR;
+  }
+
+  return f_sync(&recovery_file);
+}
+
+static void SD_Logger_CloseAll(uint8_t unmount)
+{
+  if (recovery_open != 0U)
+  {
+    (void)f_sync(&recovery_file);
+    (void)f_close(&recovery_file);
+    recovery_open = 0U;
+  }
+
+  SD_Logger_CloseAltLog(unmount);
+}
+/* =================== END MERGED: SD LOGGER =================== */
 
 /* USER CODE END 0 */
 
@@ -261,6 +502,8 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_I2C1_Init();
+  MX_SPI1_Init();
+  MX_FATFS_Init();
   /* USER CODE BEGIN 2 */
   BME280_InitCfg_t bme_cfg = {
   		  BME280_I2C_ADDR_GND,
@@ -290,7 +533,51 @@ int main(void)
   		Error_Handler();
   	}
 
+  /* ---- MERGED: SD logger init ---- */
+  HAL_GPIO_WritePin(SD_CS_GPIO_Port, SD_CS_Pin, GPIO_PIN_SET);
+  sd_dummy_ready = 1;
+  SD_Dummy_Check();
+
+  SD_Test_PushSample(HAL_GetTick());
+
+  SD_Test_Flush(0U);
+
+  SD_Test_Init();
+
+  FRESULT sd_res = SD_Logger_OpenAltLog(0U);
+    (void)sd_res;
+
+    if ((sd_res == FR_OK) && (sd_mounted != 0U))
+    {
+      FRESULT rec_res = SD_Logger_OpenRecoveryLog();
+      (void)rec_res;
+      if (rec_res == FR_OK)
+      {
+        (void)SD_Logger_LogRecoveryEvent(HAL_GetTick(), "BOOT");
+      }
+    }
+  /* ---- END MERGED: SD logger init ---- */
+
   /* USER CODE END 2 */
+
+  /* Initialize leds */
+  BSP_LED_Init(LED_GREEN);
+  BSP_LED_Init(LED_BLUE);
+  BSP_LED_Init(LED_RED);
+
+  /* Initialize USER push-button, will be used to trigger an interrupt each time it's pressed.*/
+  BSP_PB_Init(BUTTON_USER, BUTTON_MODE_EXTI);
+
+  /* Initialize COM1 port (115200, 8 bits (7-bit data + 1 stop bit), no parity */
+  BspCOMInit.BaudRate   = 115200;
+  BspCOMInit.WordLength = COM_WORDLENGTH_8B;
+  BspCOMInit.StopBits   = COM_STOPBITS_1;
+  BspCOMInit.Parity     = COM_PARITY_NONE;
+  BspCOMInit.HwFlowCtl  = COM_HWCONTROL_NONE;
+  if (BSP_COM_Init(COM1, &BspCOMInit) != BSP_ERROR_NONE)
+  {
+    Error_Handler();
+  }
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
@@ -305,6 +592,27 @@ int main(void)
 		  double press_pa = BME280_GetPress_Pa((int32_t)bme_raw.raw_press, &bme_cal);
 		}
 		HAL_Delay(10U);
+
+    /* ---- MERGED: SD logger service ---- */
+    {
+      static uint32_t last_sample_ms = 0U;
+      static uint32_t last_service_ms = 0U;
+
+      uint32_t now_ms = HAL_GetTick();
+
+      if ((now_ms - last_sample_ms) >= 100U)
+      {
+        last_sample_ms = now_ms;
+        SD_Test_PushSample(now_ms);
+      }
+
+      if ((now_ms - last_service_ms) >= 200U)
+      {
+        last_service_ms = now_ms;
+        SD_Test_Flush(0U);
+      }
+    }
+    /* ---- END MERGED: SD logger service ---- */
   }
   /* USER CODE END 3 */
 }
@@ -408,18 +716,81 @@ static void MX_I2C1_Init(void)
 }
 
 /**
+  * @brief SPI1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_SPI1_Init(void)
+{
+
+  /* USER CODE BEGIN SPI1_Init 0 */
+
+  /* USER CODE END SPI1_Init 0 */
+
+  /* USER CODE BEGIN SPI1_Init 1 */
+
+  /* USER CODE END SPI1_Init 1 */
+  /* SPI1 parameter configuration*/
+  hspi1.Instance = SPI1;
+  hspi1.Init.Mode = SPI_MODE_MASTER;
+  hspi1.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
+  hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
+  hspi1.Init.NSS = SPI_NSS_SOFT;
+  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_256;
+  hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi1.Init.CRCPolynomial = 0x0;
+  hspi1.Init.NSSPMode = SPI_NSS_PULSE_ENABLE;
+  hspi1.Init.NSSPolarity = SPI_NSS_POLARITY_LOW;
+  hspi1.Init.FifoThreshold = SPI_FIFO_THRESHOLD_01DATA;
+  hspi1.Init.TxCRCInitializationPattern = SPI_CRC_INITIALIZATION_ALL_ZERO_PATTERN;
+  hspi1.Init.RxCRCInitializationPattern = SPI_CRC_INITIALIZATION_ALL_ZERO_PATTERN;
+  hspi1.Init.MasterSSIdleness = SPI_MASTER_SS_IDLENESS_00CYCLE;
+  hspi1.Init.MasterInterDataIdleness = SPI_MASTER_INTERDATA_IDLENESS_00CYCLE;
+  hspi1.Init.MasterReceiverAutoSusp = SPI_MASTER_RX_AUTOSUSP_DISABLE;
+  hspi1.Init.MasterKeepIOState = SPI_MASTER_KEEP_IO_STATE_DISABLE;
+  hspi1.Init.IOSwap = SPI_IO_SWAP_DISABLE;
+  if (HAL_SPI_Init(&hspi1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN SPI1_Init 2 */
+
+  /* USER CODE END SPI1_Init 2 */
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
   */
 static void MX_GPIO_Init(void)
 {
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOH_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOG_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(SD_CS_GPIO_Port, SD_CS_Pin, GPIO_PIN_SET);
+
+  /*Configure GPIO pin : SD_CS_Pin */
+  GPIO_InitStruct.Pin = SD_CS_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  HAL_GPIO_Init(SD_CS_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -427,6 +798,78 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+/* ===================== MERGED: SD TEST HELPERS ===================== */
+static void SD_Dummy_Check(void)
+{
+  extern SPI_HandleTypeDef hspi1;
+  (void)hspi1;
+}
+
+static void SD_Test_PushSample(uint32_t t_sample)
+{
+  uint16_t next = (uint16_t)((test_log_w + 1U) & (SD_TEST_BUF_SIZE - 1U));
+  if (next == test_log_r)
+  {
+    test_log_overruns++;
+    return;
+  }
+
+  test_log_buf[test_log_w] = t_sample;
+  test_log_w = next;
+
+  uint16_t depth = (uint16_t)((test_log_w - test_log_r) & (SD_TEST_BUF_SIZE - 1U));
+  if (depth > test_log_max_depth)
+  {
+    test_log_max_depth = depth;
+  }
+}
+
+static void SD_Test_Flush(uint8_t drain_all)
+{
+  uint16_t local_r = test_log_r;
+  uint16_t local_w = test_log_w;
+  uint8_t rows_written = 0;
+
+  if ((sd_mounted == 0U) || (altlog_open == 0U) || (sd_write_disabled != 0U))
+  {
+    return;
+  }
+
+  while ((local_r != local_w) &&
+         ((drain_all != 0U) || (rows_written < SD_TEST_ROWS_PER_SERVICE)))
+  {
+    uint32_t sample = test_log_buf[local_r];
+
+    FRESULT wres = SD_Logger_AppendAltLog(sample, (float)rows_written * 0.5f);
+    if (wres != FR_OK)
+    {
+      (void)SD_Logger_LogRecoveryEvent(HAL_GetTick(), "SD_WRITE_ERR");
+      SD_Logger_CloseAll(1U);
+      sd_write_disabled = 1U;
+      break;
+    }
+
+    test_consumed_total++;
+    local_r = (uint16_t)((local_r + 1U) & (SD_TEST_BUF_SIZE - 1U));
+    rows_written++;
+  }
+
+  test_log_r = local_r;
+
+  uint32_t now_ms = HAL_GetTick();
+  if ((drain_all != 0U) || ((now_ms - test_last_flush_ms) > 1000U))
+  {
+    test_flush_count++;
+    test_last_flush_ms = now_ms;
+  }
+}
+
+static void SD_Test_Init(void)
+{
+  /* Χωρίς κάρτα προς το παρόν, το αφήνουμε κλειστό/μη έτοιμο. */
+  test_sd_ok = 0;
+}
+/* =================== END MERGED: SD TEST HELPERS =================== */
 
 /* USER CODE END 4 */
 
