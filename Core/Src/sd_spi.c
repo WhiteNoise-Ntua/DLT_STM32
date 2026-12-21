@@ -112,7 +112,7 @@ uint8_t SD_SPI_Init(void)
       }
     }
 
-  sd_is_sdhc = 1U;
+
   cs_high();
   return 1U;
 }
