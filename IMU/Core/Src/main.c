@@ -21,7 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include <string.h>
+#include "lsm6dso32x.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -44,15 +44,19 @@
 COM_InitTypeDef BspCOMInit;
 
 SPI_HandleTypeDef hspi1;
+DMA_HandleTypeDef hdma_spi1_rx;
+DMA_HandleTypeDef hdma_spi1_tx;
 
 /* USER CODE BEGIN PV */
-float accel[3], gyro[3];
+IMU_Data_t imu;
 int imu_status;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_SPI1_Init(void);
 /* USER CODE BEGIN PFP */
 
@@ -60,48 +64,7 @@ static void MX_SPI1_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-static void imu_xfer(uint8_t *tx, uint8_t *rx, uint16_t n) {
-    HAL_GPIO_WritePin(IMU_CS_GPIO_Port, IMU_CS_Pin, GPIO_PIN_RESET);
-    HAL_SPI_TransmitReceive(&hspi1, tx, rx, n, 100);
-    HAL_GPIO_WritePin(IMU_CS_GPIO_Port, IMU_CS_Pin, GPIO_PIN_SET);
-}
 
-static void imu_write(uint8_t reg, uint8_t val) {
-    uint8_t tx[2] = { reg & 0x7F, val }, rx[2];
-    imu_xfer(tx, rx, 2);
-}
-
-static void imu_read(uint8_t reg, uint8_t *data, uint16_t len) { // len <= 14
-    uint8_t tx[15] = { reg | 0x80 }, rx[15] = {0};
-    imu_xfer(tx, rx, len + 1);
-    memcpy(data, &rx[1], len);   // #include <string.h>
-}
-
-int imu_init(void) {
-    uint8_t id, r;
-    HAL_Delay(50);
-    imu_read(0x0F, &id, 1);
-    if (id != 0x6C) return -1;      // WHO_AM_I
-
-    imu_write(0x12, 0x01);          // software reset
-    HAL_Delay(10);
-    imu_write(0x12, 0x44);          // BDU + auto-increment
-    imu_write(0x13, 0x04);          // I2C disable
-    imu_read(0x18, &r, 1);
-    imu_write(0x18, r | 0x02);      // I3C disable
-    imu_write(0x10, 0x40);          // accel: 104 Hz, ±4 g
-    imu_write(0x11, 0x4C);          // gyro: 104 Hz, ±2000 dps
-    return 0;
-}
-
-void imu_get(float a_g[3], float w_dps[3]) {
-    uint8_t b[12];
-    imu_read(0x22, b, 12);          // πρώτα gyro, μετά accel
-    for (int i = 0; i < 3; i++) {
-        w_dps[i] = (int16_t)(b[2*i] | (b[2*i+1] << 8)) * 0.070f;
-        a_g[i]   = (int16_t)(b[2*i+6] | (b[2*i+7] << 8)) * 0.000122f;
-    }
-}
 /* USER CODE END 0 */
 
 /**
@@ -133,9 +96,13 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_SPI1_Init();
   /* USER CODE BEGIN 2 */
-  imu_status = imu_init();      // 0 = OK, -1 = λάθος WHO_AM_I
+  imu_status = LSM6DSO32X_Init(&hspi1);
+  if (imu_status == HAL_OK) {
+    imu_status = LSM6DSO32X_Calibrate();   // ακίνητη πλακέτα
+  }
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -165,11 +132,11 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  if (imu_status == 0) {
-		  imu_get(accel, gyro);
-	  }
-	  HAL_Delay(100);
-
+	 if (imu_status == HAL_OK) {
+	   LSM6DSO32X_Read_IT();                // ή LSM6DSO32X_Read_DMA()
+	   HAL_Delay(10);
+	   LSM6DSO32X_GetData(&imu);
+	 }
   }
   /* USER CODE END 3 */
 }
@@ -201,7 +168,7 @@ void SystemClock_Config(void)
   RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
-  RCC_OscInitStruct.PLL.PLLM = 1;
+  RCC_OscInitStruct.PLL.PLLM = 4;
   RCC_OscInitStruct.PLL.PLLN = 24;
   RCC_OscInitStruct.PLL.PLLP = 2;
   RCC_OscInitStruct.PLL.PLLQ = 4;
@@ -261,7 +228,7 @@ static void MX_SPI1_Init(void)
   hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
   hspi1.Init.CRCPolynomial = 0x0;
-  hspi1.Init.NSSPMode = SPI_NSS_PULSE_ENABLE;
+  hspi1.Init.NSSPMode = SPI_NSS_PULSE_DISABLE;
   hspi1.Init.NSSPolarity = SPI_NSS_POLARITY_LOW;
   hspi1.Init.FifoThreshold = SPI_FIFO_THRESHOLD_01DATA;
   hspi1.Init.TxCRCInitializationPattern = SPI_CRC_INITIALIZATION_ALL_ZERO_PATTERN;
@@ -278,6 +245,25 @@ static void MX_SPI1_Init(void)
   /* USER CODE BEGIN SPI1_Init 2 */
 
   /* USER CODE END SPI1_Init 2 */
+
+}
+
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA1_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA1_Stream0_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Stream0_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Stream0_IRQn);
+  /* DMA1_Stream1_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Stream1_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Stream1_IRQn);
 
 }
 
@@ -301,7 +287,7 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(IMU_CS_GPIO_Port, IMU_CS_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(IMU_CS_GPIO_Port, IMU_CS_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin : IMU_CS_Pin */
   GPIO_InitStruct.Pin = IMU_CS_Pin;
@@ -316,6 +302,15 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi)
+{
+  LSM6DSO32X_OnTxRxCplt(hspi);
+}
+
+void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *hspi)
+{
+  LSM6DSO32X_OnError(hspi);
+}
 
 /* USER CODE END 4 */
 
