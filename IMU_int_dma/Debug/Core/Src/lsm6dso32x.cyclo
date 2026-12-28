@@ -1,0 +1,14 @@
+../Core/Src/lsm6dso32x.c:32:13:cs	1
+../Core/Src/lsm6dso32x.c:37:26:write_reg	1
+../Core/Src/lsm6dso32x.c:46:26:read_regs	3
+../Core/Src/lsm6dso32x.c:59:26:write_check	3
+../Core/Src/lsm6dso32x.c:67:16:to_i16	1
+../Core/Src/lsm6dso32x.c:72:19:LSM6DSO32X_Init	12
+../Core/Src/lsm6dso32x.c:96:19:LSM6DSO32X_Calibrate	13
+../Core/Src/lsm6dso32x.c:121:26:start_read	10
+../Core/Src/lsm6dso32x.c:154:19:LSM6DSO32X_Read_IT	1
+../Core/Src/lsm6dso32x.c:155:19:LSM6DSO32X_Read_DMA	1
+../Core/Src/lsm6dso32x.c:157:6:LSM6DSO32X_OnTxRxCplt	6
+../Core/Src/lsm6dso32x.c:165:6:LSM6DSO32X_OnError	3
+../Core/Src/lsm6dso32x.c:172:13:LSM6DSO32X_GetState	1
+../Core/Src/lsm6dso32x.c:174:9:LSM6DSO32X_GetData	6
