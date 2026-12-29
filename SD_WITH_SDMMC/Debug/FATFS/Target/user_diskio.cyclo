@@ -1,0 +1,6 @@
+../FATFS/Target/user_diskio.c:23:16:SD_WaitReady	3
+../FATFS/Target/user_diskio.c:61:9:USER_initialize	4
+../FATFS/Target/user_diskio.c:92:9:USER_status	1
+../FATFS/Target/user_diskio.c:100:9:USER_read	7
+../FATFS/Target/user_diskio.c:123:9:USER_write	7
+../FATFS/Target/user_diskio.c:147:9:USER_ioctl	9

@@ -1,0 +1,7 @@
+../Core/Src/logger.c:24:13:LogEvent	96	static
+../Core/Src/logger.c:40:13:Fail	8	static
+../Core/Src/logger.c:47:9:Logger_Init	24	static
+../Core/Src/logger.c:75:6:Logger_Push	24	static
+../Core/Src/logger.c:89:6:Logger_Service	88	static
+../Core/Src/logger.c:124:6:Logger_Stop	8	static
+../Core/Src/logger.c:134:10:Logger_Dropped	4	static

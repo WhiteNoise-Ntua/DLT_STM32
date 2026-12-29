@@ -1,0 +1,6 @@
+../FATFS/Target/user_diskio.c:23:16:SD_WaitReady	16	static
+../FATFS/Target/user_diskio.c:61:9:USER_initialize	16	static
+../FATFS/Target/user_diskio.c:92:9:USER_status	16	static
+../FATFS/Target/user_diskio.c:100:9:USER_read	32	static
+../FATFS/Target/user_diskio.c:123:9:USER_write	32	static
+../FATFS/Target/user_diskio.c:147:9:USER_ioctl	56	static
